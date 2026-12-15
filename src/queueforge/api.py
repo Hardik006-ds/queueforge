@@ -2,10 +2,14 @@
 
 import logging
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
 
+from queueforge import queue
+from queueforge.config import settings
+from queueforge.models import Job, JobCreate
 from queueforge.redis_client import create_redis_client
 
 logger = logging.getLogger("uvicorn.error")
@@ -14,16 +18,45 @@ app = FastAPI(title="queueforge")
 redis_client = create_redis_client()
 
 
+@app.exception_handler(RedisError)
+def handle_redis_error(request: Request, error: RedisError) -> JSONResponse:
+    """Turn a Redis failure in any endpoint into a clear 503."""
+    # Full details go to our logs. Callers get a short message with no internals.
+    logger.warning("Redis error on %s %s: %s", request.method, request.url.path, error)
+    return JSONResponse(
+        status_code=503,
+        content={"status": "error", "redis": False, "error": "Cannot reach Redis"},
+    )
+
+
+@app.exception_handler(RequestValidationError)
+def handle_bad_input(request: Request, error: RequestValidationError) -> JSONResponse:
+    """Say what was wrong with the request, without repeating the bad input back."""
+    # The default reply includes the input, and crashes if that input is not valid JSON
+    problems = [{"loc": item["loc"], "msg": item["msg"]} for item in error.errors()]
+    return JSONResponse(status_code=422, content={"detail": problems})
+
+
 @app.get("/health")
 def health():
     """Report whether the API can reach Redis."""
-    try:
-        redis_client.ping()
-    except RedisError as error:
-        # Full details go to our logs. Callers get a short message with no internals.
-        logger.warning("Health check failed: %s", error)
-        return JSONResponse(
-            status_code=503,
-            content={"status": "error", "redis": False, "error": "Cannot reach Redis"},
-        )
+    # If this raises, handle_redis_error above sends the 503
+    redis_client.ping()
     return {"status": "ok", "redis": True}
+
+
+@app.post("/jobs", status_code=201)
+def create_job(body: JobCreate) -> Job:
+    """Create a job and queue it."""
+    # delay_seconds is accepted but not used yet. Delayed jobs arrive in step 6.
+    max_attempts = body.max_attempts or settings.default_max_attempts
+    return queue.enqueue(redis_client, body.type, body.payload, max_attempts)
+
+
+@app.get("/jobs/{job_id}")
+def read_job(job_id: str) -> Job:
+    """Return one job."""
+    job = queue.get_job(redis_client, job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return job
