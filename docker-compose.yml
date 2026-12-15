@@ -1,0 +1,41 @@
+# Fixed name, so containers and volumes are named the same in any folder
+name: queueforge
+
+services:
+  redis:
+    image: redis:7
+    # Append-only file: Redis logs every write to disk so data survives a restart
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      # 127.0.0.1 means only this PC can connect. Redis has no password here.
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      # Check for PONG because redis-cli can exit with success even on an error reply
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    # Development mode: restart the server when a file in src changes
+    command: ["uvicorn", "queueforge.api:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "/app/src"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Inside Compose, the hostname "redis" is the redis service above
+      REDIS_URL: redis://redis:6379/0
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      # ro = read-only: the container sees your edits but cannot change your code
+      - ./src:/app/src:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  redis-data:

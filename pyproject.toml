@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "queueforge"
+version = "0.1.0"
+description = "A Redis-backed job queue with retries, delayed jobs, a dead letter list and crash recovery"
+requires-python = ">=3.11"
+# "~=" allows small bug-fix updates but blocks bigger jumps that could break us.
+dependencies = [
+    "fastapi~=0.168.1",
+    "uvicorn~=0.57.0",
+    "redis~=8.2.1",
+    "pydantic~=2.14.4",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

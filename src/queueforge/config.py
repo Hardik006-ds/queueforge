@@ -1,0 +1,28 @@
+"""All settings in one place, read from environment variables."""
+
+import os
+from dataclasses import dataclass
+
+
+# frozen=True stops code from changing settings by accident while running
+@dataclass(frozen=True)
+class Settings:
+    redis_url: str
+    default_max_attempts: int
+    retry_base_delay_seconds: float
+    retry_max_delay_seconds: float
+    lease_seconds: float
+
+
+def load_settings() -> Settings:
+    """Read settings from the environment, using safe defaults for anything missing."""
+    return Settings(
+        redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+        default_max_attempts=int(os.getenv("DEFAULT_MAX_ATTEMPTS", "3")),
+        retry_base_delay_seconds=float(os.getenv("RETRY_BASE_DELAY_SECONDS", "2")),
+        retry_max_delay_seconds=float(os.getenv("RETRY_MAX_DELAY_SECONDS", "60")),
+        lease_seconds=float(os.getenv("LEASE_SECONDS", "30")),
+    )
+
+
+settings = load_settings()
