@@ -58,3 +58,11 @@ class Job(BaseModel):
     created_at: float
     updated_at: float
     run_at: float | None
+
+
+class DeadJobs(BaseModel):
+    """One page of the dead letter list."""
+
+    # How many dead jobs exist in all, not just on this page
+    total: int
+    jobs: list[Job]

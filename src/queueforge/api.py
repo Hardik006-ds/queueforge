@@ -1,8 +1,9 @@
 """The HTTP API."""
 
 import logging
+from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
@@ -10,7 +11,7 @@ from redis.exceptions import RedisError
 from queueforge import queue
 from queueforge.config import settings
 from queueforge.handlers import HANDLERS
-from queueforge.models import Job, JobCreate
+from queueforge.models import DeadJobs, Job, JobCreate
 from queueforge.redis_client import create_redis_client
 
 logger = logging.getLogger("uvicorn.error")
@@ -68,3 +69,24 @@ def read_job(job_id: str) -> Job:
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return job
+
+
+@app.get("/dead")
+def read_dead_jobs(
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    # The upper limit only keeps absurd numbers from causing an error inside Redis
+    offset: Annotated[int, Query(ge=0, le=1_000_000_000)] = 0,
+) -> DeadJobs:
+    """List jobs that failed for good, newest first. Use offset to see later pages."""
+    return queue.list_dead(redis_client, limit, offset)
+
+
+@app.post("/dead/{job_id}/requeue")
+def requeue_dead_job(job_id: str) -> Job:
+    """Send a dead job back to the waiting list with its attempts reset."""
+    if queue.get_job(redis_client, job_id) is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if not queue.requeue_dead(redis_client, job_id):
+        raise HTTPException(status_code=409, detail="Job is not in the dead letter list")
+    # A free worker can start the job at once, so the status may already be past "waiting"
+    return queue.get_job(redis_client, job_id)

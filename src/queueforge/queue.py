@@ -8,7 +8,28 @@ from typing import Any
 import redis
 
 from queueforge import keys
-from queueforge.models import Job, JobStatus
+from queueforge.models import DeadJobs, Job, JobStatus
+
+# Redis runs a Lua script as one action, so nothing else can happen halfway through.
+# We need that here because the script makes a decision: only the caller whose LREM really
+# removes the id may queue the job. MULTI/EXEC cannot do "if" in the middle.
+#
+# Every key comes in through KEYS, and none is built inside the script, for two reasons:
+# Redis expects scripts to declare the keys they use (Redis Cluster needs this to send the
+# script to the right server), and our key names stay in one place, keys.py.
+REQUEUE_DEAD_SCRIPT = """
+local dead_list, job_hash, waiting_list = KEYS[1], KEYS[2], KEYS[3]
+local job_id, now = ARGV[1], ARGV[2]
+
+-- 0 means remove every copy of the id
+if redis.call("LREM", dead_list, 0, job_id) == 0 then
+    return 0
+end
+redis.call("HSET", job_hash,
+    "status", "waiting", "attempts", 0, "run_at", "", "updated_at", now)
+redis.call("LPUSH", waiting_list, job_id)
+return 1
+"""
 
 
 def enqueue(
@@ -66,16 +87,61 @@ def mark_processing(client: redis.Redis, job_id: str) -> None:
 
 def mark_done(client: redis.Redis, job_id: str, result_json: str) -> None:
     """Record success and save the result."""
-    _finish(client, job_id, {"status": JobStatus.DONE.value, "result": result_json})
+    # One transaction, so a finished job is never left in the processing list
+    with client.pipeline(transaction=True) as pipe:
+        pipe.hset(
+            keys.job_key(job_id),
+            mapping={
+                "status": JobStatus.DONE.value,
+                "result": result_json,
+                "updated_at": time.time(),
+            },
+        )
+        pipe.lrem(keys.PROCESSING, 1, job_id)
+        pipe.execute()
 
 
 def mark_dead(client: redis.Redis, job_id: str, attempts: int, error: str) -> None:
-    """Record that the job failed for good."""
-    _finish(
-        client,
-        job_id,
-        {"status": JobStatus.DEAD.value, "attempts": attempts, "last_error": error},
+    """Record that the job failed for good, and add it to the dead letter list."""
+    # One transaction, so the job moves from processing to dead with no gap
+    with client.pipeline(transaction=True) as pipe:
+        pipe.hset(
+            keys.job_key(job_id),
+            mapping={
+                "status": JobStatus.DEAD.value,
+                "attempts": attempts,
+                "last_error": error,
+                "updated_at": time.time(),
+            },
+        )
+        pipe.lpush(keys.DEAD, job_id)
+        pipe.lrem(keys.PROCESSING, 1, job_id)
+        pipe.execute()
+
+
+def list_dead(client: redis.Redis, limit: int, offset: int) -> DeadJobs:
+    """Return one page of dead jobs, newest first, and how many there are in all."""
+    with client.pipeline(transaction=True) as pipe:
+        pipe.llen(keys.DEAD)
+        # Both ends of a Redis range are included, so subtract 1
+        pipe.lrange(keys.DEAD, offset, offset + limit - 1)
+        total, job_ids = pipe.execute()
+
+    # Fetch all the jobs in one round trip instead of one request per job
+    with client.pipeline(transaction=False) as pipe:
+        for job_id in job_ids:
+            pipe.hgetall(keys.job_key(job_id))
+        jobs = [_from_hash(data) for data in pipe.execute() if data]
+    return DeadJobs(total=total, jobs=jobs)
+
+
+def requeue_dead(client: redis.Redis, job_id: str) -> bool:
+    """Give a dead job a fresh start. Returns False if it is not in the dead list."""
+    script_keys = [keys.DEAD, keys.job_key(job_id), keys.WAITING]
+    moved = client.eval(
+        REQUEUE_DEAD_SCRIPT, len(script_keys), *script_keys, job_id, time.time()
     )
+    return moved == 1
 
 
 def schedule_retry(
@@ -131,15 +197,6 @@ def drop_missing_job(client: redis.Redis, job_id: str) -> None:
 def result_to_json(result: Any) -> str:
     """Turn a handler's result into JSON text. Raises if it cannot be valid JSON."""
     return json.dumps(result, allow_nan=False)
-
-
-def _finish(client: redis.Redis, job_id: str, changes: dict[str, str | int]) -> None:
-    """Update the job and take it off the processing list in one transaction."""
-    # Done together, so a finished job is never left in the processing list
-    with client.pipeline(transaction=True) as pipe:
-        pipe.hset(keys.job_key(job_id), mapping={**changes, "updated_at": time.time()})
-        pipe.lrem(keys.PROCESSING, 1, job_id)
-        pipe.execute()
 
 
 def _to_hash(job: Job) -> dict[str, str | int | float]:

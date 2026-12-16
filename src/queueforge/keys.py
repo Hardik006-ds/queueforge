@@ -5,6 +5,7 @@ PREFIX = "qf:"
 WAITING = PREFIX + "waiting"
 PROCESSING = PREFIX + "processing"
 DELAYED = PREFIX + "delayed"
+DEAD = PREFIX + "dead"
 
 
 def job_key(job_id: str) -> str:
