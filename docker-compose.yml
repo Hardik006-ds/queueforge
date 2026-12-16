@@ -60,10 +60,16 @@ services:
     # Profiles keep this out of a normal "up". Run it with: docker compose run --rm tests
     profiles: ["test"]
     command: ["pytest", "-v"]
+    environment:
+      # Database 15, not 0. Tests clear their database, and real jobs live in 0.
+      REDIS_URL: redis://redis:6379/15
     volumes:
       # Mounted like src, so edited tests run without a rebuild
       - ./src:/app/src:ro
       - ./tests:/app/tests:ro
+    depends_on:
+      redis:
+        condition: service_healthy
 
 volumes:
   redis-data:
