@@ -69,9 +69,58 @@ def mark_done(client: redis.Redis, job_id: str, result_json: str) -> None:
     _finish(client, job_id, {"status": JobStatus.DONE.value, "result": result_json})
 
 
-def mark_dead(client: redis.Redis, job_id: str, error: str) -> None:
+def mark_dead(client: redis.Redis, job_id: str, attempts: int, error: str) -> None:
     """Record that the job failed for good."""
-    _finish(client, job_id, {"status": JobStatus.DEAD.value, "last_error": error})
+    _finish(
+        client,
+        job_id,
+        {"status": JobStatus.DEAD.value, "attempts": attempts, "last_error": error},
+    )
+
+
+def schedule_retry(
+    client: redis.Redis, job_id: str, attempts: int, error: str, run_at: float
+) -> None:
+    """Record a failure and park the job until run_at (unix time)."""
+    # One transaction, so the job moves from processing to delayed with no gap
+    with client.pipeline(transaction=True) as pipe:
+        pipe.hset(
+            keys.job_key(job_id),
+            mapping={
+                "status": JobStatus.RETRYING.value,
+                "attempts": attempts,
+                "last_error": error,
+                "run_at": run_at,
+                "updated_at": time.time(),
+            },
+        )
+        # A sorted set ordered by time makes "which jobs are due?" a quick lookup
+        pipe.zadd(keys.DELAYED, {job_id: run_at})
+        pipe.lrem(keys.PROCESSING, 1, job_id)
+        pipe.execute()
+
+
+def move_due_retries(client: redis.Redis) -> list[str]:
+    """Move retries whose time has come back to the waiting list. Returns the moved ids.
+
+    TEMPORARY: step 6 replaces this with a scheduler that moves each job in one atomic
+    action. Here, a crash between the zrem and the transaction below would lose the retry.
+    """
+    moved = []
+    for job_id in client.zrangebyscore(keys.DELAYED, "-inf", time.time()):
+        # zrem returns 1 only for the worker that really removed the id, so when
+        # several workers see the same due job, only one of them queues it
+        if client.zrem(keys.DELAYED, job_id) == 0:
+            continue
+        with client.pipeline(transaction=True) as pipe:
+            pipe.hset(
+                keys.job_key(job_id),
+                mapping={"status": JobStatus.WAITING.value, "updated_at": time.time()},
+            )
+            pipe.lpush(keys.WAITING, job_id)
+            pipe.execute()
+        moved.append(job_id)
+    return moved
 
 
 def drop_missing_job(client: redis.Redis, job_id: str) -> None:
@@ -84,7 +133,7 @@ def result_to_json(result: Any) -> str:
     return json.dumps(result, allow_nan=False)
 
 
-def _finish(client: redis.Redis, job_id: str, changes: dict[str, str]) -> None:
+def _finish(client: redis.Redis, job_id: str, changes: dict[str, str | int]) -> None:
     """Update the job and take it off the processing list in one transaction."""
     # Done together, so a finished job is never left in the processing list
     with client.pipeline(transaction=True) as pipe:

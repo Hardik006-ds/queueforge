@@ -49,6 +49,7 @@ class Job(BaseModel):
     type: str
     payload: dict[str, Any]
     status: JobStatus
+    # How many times the job has failed so far
     attempts: int
     max_attempts: int
     last_error: str | None

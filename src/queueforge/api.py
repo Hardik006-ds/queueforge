@@ -9,6 +9,7 @@ from redis.exceptions import RedisError
 
 from queueforge import queue
 from queueforge.config import settings
+from queueforge.handlers import HANDLERS
 from queueforge.models import Job, JobCreate
 from queueforge.redis_client import create_redis_client
 
@@ -48,6 +49,13 @@ def health():
 @app.post("/jobs", status_code=201)
 def create_job(body: JobCreate) -> Job:
     """Create a job and queue it."""
+    # Tell the caller now, instead of accepting a job that can only fail later
+    if body.type not in HANDLERS:
+        known_types = ", ".join(sorted(HANDLERS))
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown job type {body.type!r}. Known types: {known_types}",
+        )
     # delay_seconds is accepted but not used yet. Delayed jobs arrive in step 6.
     max_attempts = body.max_attempts or settings.default_max_attempts
     return queue.enqueue(redis_client, body.type, body.payload, max_attempts)

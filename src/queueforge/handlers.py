@@ -2,6 +2,7 @@
 
 These four are demo handlers for testing the queue.
 A handler gets the payload, returns a JSON-friendly result, and raises to report failure.
+A normal exception means "try again later". PermanentError means "do not bother".
 """
 
 import random
@@ -10,6 +11,10 @@ from collections.abc import Callable
 from typing import Any
 
 Payload = dict[str, Any]
+
+
+class PermanentError(Exception):
+    """Raise this when retrying cannot help, for example when the input is wrong."""
 
 
 def echo(payload: Payload) -> Payload:

@@ -55,5 +55,15 @@ services:
       redis:
         condition: service_healthy
 
+  tests:
+    build: .
+    # Profiles keep this out of a normal "up". Run it with: docker compose run --rm tests
+    profiles: ["test"]
+    command: ["pytest", "-v"]
+    volumes:
+      # Mounted like src, so edited tests run without a rebuild
+      - ./src:/app/src:ro
+      - ./tests:/app/tests:ro
+
 volumes:
   redis-data:

@@ -4,15 +4,20 @@ Run with: python -m queueforge.worker
 """
 
 import logging
+import random
 import signal
 import socket
 import threading
+import time
 
 import redis
 from redis.exceptions import RedisError
 
 from queueforge import queue
-from queueforge.handlers import HANDLERS
+from queueforge.backoff import retry_delay
+from queueforge.config import settings
+from queueforge.handlers import HANDLERS, PermanentError
+from queueforge.models import Job
 from queueforge.redis_client import SOCKET_TIMEOUT_SECONDS, create_redis_client
 
 # How long to wait inside Redis for a job before checking if we were asked to stop
@@ -52,18 +57,47 @@ def process_job(client: redis.Redis, job_id: str) -> None:
     try:
         handler = HANDLERS.get(job.type)
         if handler is None:
-            raise ValueError(f"no handler for job type {job.type!r}")
+            # The API rejects unknown types, but this worker may be running older code
+            raise PermanentError(f"no handler for job type {job.type!r}")
         # Converting to JSON is inside the try because a bad result is also a job failure
         result_json = queue.result_to_json(handler(job.payload))
     except Exception as error:
-        # TEMPORARY: step 4 will retry here instead of giving up on the first failure
-        queue.mark_dead(client, job_id, f"{type(error).__name__}: {error}")
-        # %r keeps the error on one line, so every line has the worker and job id
-        logger.error("failed error=%r", error, extra=about_job)
+        handle_failure(client, job, error)
         return
 
     queue.mark_done(client, job_id, result_json)
     logger.info("done result=%s", result_json, extra=about_job)
+
+
+def handle_failure(client: redis.Redis, job: Job, error: Exception) -> None:
+    """Schedule a retry, or give up if retrying cannot help or attempts ran out."""
+    about_job = {"job_id": job.id}
+    attempts = job.attempts + 1
+    error_text = f"{type(error).__name__}: {error}"
+
+    # %r in the log lines keeps the error on one line, so every line has the job id
+    if isinstance(error, PermanentError) or attempts >= job.max_attempts:
+        queue.mark_dead(client, job.id, attempts, error_text)
+        logger.error(
+            "dead attempts=%d/%d error=%r", attempts, job.max_attempts, error, extra=about_job
+        )
+        return
+
+    delay = retry_delay(
+        attempts,
+        settings.retry_base_delay_seconds,
+        settings.retry_max_delay_seconds,
+        random.random(),
+    )
+    queue.schedule_retry(client, job.id, attempts, error_text, time.time() + delay)
+    logger.warning(
+        "failed attempts=%d/%d retry_in=%.2fs error=%r",
+        attempts,
+        job.max_attempts,
+        delay,
+        error,
+        extra=about_job,
+    )
 
 
 def run(client: redis.Redis, stop: threading.Event) -> None:
@@ -71,6 +105,10 @@ def run(client: redis.Redis, stop: threading.Event) -> None:
     while not stop.is_set():
         job_id = None
         try:
+            # TEMPORARY: step 6 moves this into its own scheduler loop
+            for due_id in queue.move_due_retries(client):
+                logger.info("retry is due, moved to waiting", extra={"job_id": due_id})
+
             job_id = queue.take_job(client, BLOCK_SECONDS)
             if job_id is not None:
                 process_job(client, job_id)
