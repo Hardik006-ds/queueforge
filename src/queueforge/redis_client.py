@@ -4,6 +4,10 @@ import redis
 
 from queueforge.config import settings
 
+# How long to wait for a Redis reply. This must be longer than the worker's
+# BLMOVE wait (BLOCK_SECONDS in worker.py), or waiting for a job would time out.
+SOCKET_TIMEOUT_SECONDS = 5
+
 
 def create_redis_client() -> redis.Redis:
     """Create a client. It connects on the first command, not here."""
@@ -13,5 +17,5 @@ def create_redis_client() -> redis.Redis:
         decode_responses=True,
         # Without timeouts, a frozen Redis would make our requests hang forever
         socket_connect_timeout=2,
-        socket_timeout=5,
+        socket_timeout=SOCKET_TIMEOUT_SECONDS,
     )

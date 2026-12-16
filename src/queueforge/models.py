@@ -52,6 +52,8 @@ class Job(BaseModel):
     attempts: int
     max_attempts: int
     last_error: str | None
+    # Whatever the handler returned. None until the job is done.
+    result: Any = None
     created_at: float
     updated_at: float
     run_at: float | None

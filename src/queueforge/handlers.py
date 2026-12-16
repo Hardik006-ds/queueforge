@@ -1,0 +1,41 @@
+"""The functions that do the work, looked up by job type.
+
+These four are demo handlers for testing the queue.
+A handler gets the payload, returns a JSON-friendly result, and raises to report failure.
+"""
+
+import random
+import time
+from collections.abc import Callable
+from typing import Any
+
+Payload = dict[str, Any]
+
+
+def echo(payload: Payload) -> Payload:
+    """Return the payload unchanged."""
+    return payload
+
+
+def sleep(payload: Payload) -> None:
+    """Pretend to do slow work. Payload: {"seconds": 2}"""
+    time.sleep(float(payload.get("seconds", 1)))
+
+
+def fail(payload: Payload) -> None:
+    """Always fail."""
+    raise RuntimeError("this job always fails")
+
+
+def flaky(payload: Payload) -> None:
+    """Fail at random. Payload: {"fail_probability": 0.5}"""
+    if random.random() < float(payload.get("fail_probability", 0.5)):
+        raise RuntimeError("this job failed at random")
+
+
+HANDLERS: dict[str, Callable[[Payload], Any]] = {
+    "echo": echo,
+    "sleep": sleep,
+    "fail": fail,
+    "flaky": flaky,
+}
