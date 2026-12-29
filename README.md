@@ -62,7 +62,7 @@ project, and the tests use a separate Redis database, so neither touches your jo
 ## How it works
 
 ```mermaid
-flowchart LR
+flowchart TB
     client([Client]) -->|POST /jobs| api[API]
     api --> waiting[("qf:waiting")]
     api -->|with delay_seconds| delayed[("qf:delayed")]
