@@ -33,6 +33,15 @@ services:
     volumes:
       # ro = read-only: the container sees your edits but cannot change your code
       - ./src:/app/src:ro
+    healthcheck:
+      # Makes "up --wait" wait until the API really answers. The image has no curl.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=6)"]
+      # Check every second while starting, then only every 10 seconds
+      start_period: 30s
+      start_interval: 1s
+      interval: 10s
+      timeout: 8s
+      retries: 3
     depends_on:
       redis:
         condition: service_healthy
