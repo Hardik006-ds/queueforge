@@ -1,6 +1,6 @@
 """The functions that do the work, looked up by job type.
 
-These four are demo handlers for testing the queue.
+These four are demo handlers for testing the queue. Other projects add their own with register().
 A handler gets the payload, returns a JSON-friendly result, and raises to report failure.
 A normal exception means "try again later". PermanentError means "do not bother".
 
@@ -49,3 +49,11 @@ HANDLERS: dict[str, Callable[[Payload], Any]] = {
     "fail": fail,
     "flaky": flaky,
 }
+
+
+def register(job_type: str, handler: Callable[[Payload], Any]) -> None:
+    """Add a job type. Call this before the worker starts."""
+    # Replacing a handler silently would make jobs run the wrong code
+    if job_type in HANDLERS:
+        raise ValueError(f"job type {job_type!r} is already registered")
+    HANDLERS[job_type] = handler

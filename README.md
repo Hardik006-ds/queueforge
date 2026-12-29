@@ -117,16 +117,46 @@ Errors: 400 unknown job type, 404 no such job, 409 job is not dead, 422 invalid 
 
 ## Add your own job type
 
-Add a function to [`handlers.py`](src/queueforge/handlers.py) and register it in `HANDLERS`,
-then restart the workers with `docker compose restart worker`:
+You do not need to change queueforge. Install it in your own project:
+
+```
+pip install "queueforge @ git+https://github.com/Hardik006-ds/queueforge@v0.1.0"
+```
+
+Then write a worker file that registers your functions and starts the worker:
 
 ```python
+# my_worker.py
+from queueforge import worker
+from queueforge.handlers import PermanentError, register
+
+
 def resize_image(payload):
     if "url" not in payload:
         raise PermanentError("url is missing")  # retrying cannot help
     ...  # any other exception means "try again later"
     return {"resized": True}  # saved as the job's result
+
+
+if __name__ == "__main__":
+    register("resize_image", resize_image)
+    worker.main()
 ```
+
+Run it with `python my_worker.py`, with `REDIS_URL` set to your Redis. `register` raises
+`ValueError` if the name is already used, so one job type cannot silently replace another.
+
+Add jobs from Python:
+
+```python
+from queueforge import queue
+from queueforge.redis_client import create_redis_client
+
+queue.enqueue(create_redis_client(), "resize_image", {"url": "..."}, max_attempts=3)
+```
+
+Queueforge's own `POST /jobs` rejects your job types, because the API is a separate process
+that has not registered them.
 
 **A handler must be safe to run twice.** Delivery is *at least once*: if a worker dies after
 doing the work but before saving that it is done, the job runs again. Set a value instead of
