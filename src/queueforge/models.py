@@ -26,9 +26,8 @@ class JobCreate(BaseModel):
     type: str = Field(min_length=1, max_length=100)
     payload: dict[str, Any] = Field(default_factory=dict)
     max_attempts: int | None = Field(default=None, ge=1, le=20)
-    delay_seconds: float | None = Field(
-        default=None, ge=0, description="Accepted but ignored until step 6"
-    )
+    # The limit of 30 days catches mistakes, such as sending milliseconds
+    delay_seconds: float | None = Field(default=None, ge=0, le=30 * 24 * 60 * 60)
 
     @field_validator("payload")
     @classmethod

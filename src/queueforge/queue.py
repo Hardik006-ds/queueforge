@@ -31,31 +31,56 @@ redis.call("LPUSH", waiting_list, job_id)
 return 1
 """
 
+# Same idea: every worker runs a scheduler, and only the one whose ZREM really removes
+# the id may queue the job. The caller finds the due ids first and runs this once per job,
+# because the script could not declare the job's key if it looked up the ids itself.
+MOVE_DUE_JOB_SCRIPT = """
+local delayed_set, job_hash, waiting_list = KEYS[1], KEYS[2], KEYS[3]
+local job_id, now = ARGV[1], ARGV[2]
+
+if redis.call("ZREM", delayed_set, job_id) == 0 then
+    return 0
+end
+redis.call("HSET", job_hash, "status", "waiting", "updated_at", now)
+redis.call("LPUSH", waiting_list, job_id)
+return 1
+"""
+
 
 def enqueue(
-    client: redis.Redis, job_type: str, payload: dict[str, Any], max_attempts: int
+    client: redis.Redis,
+    job_type: str,
+    payload: dict[str, Any],
+    max_attempts: int,
+    delay_seconds: float | None = None,
 ) -> Job:
-    """Save a new job and put its id in the waiting list."""
+    """Save a new job and queue it, now or after delay_seconds."""
     now = time.time()
+    # A delay of 0 is the same as no delay
+    run_at = now + delay_seconds if delay_seconds else None
     job = Job(
         id=str(uuid.uuid4()),
         type=job_type,
         payload=payload,
-        status=JobStatus.WAITING,
+        status=JobStatus.DELAYED if run_at else JobStatus.WAITING,
         attempts=0,
         max_attempts=max_attempts,
         last_error=None,
         created_at=now,
         updated_at=now,
-        run_at=None,
+        run_at=run_at,
     )
 
     # transaction=True wraps both commands in MULTI/EXEC, so no other program
     # can see a job that is saved but not queued, or queued but not saved.
     with client.pipeline(transaction=True) as pipe:
         pipe.hset(keys.job_key(job.id), mapping=_to_hash(job))
-        # Push on the left. Workers take from the right, so the oldest job runs first.
-        pipe.lpush(keys.WAITING, job.id)
+        if run_at:
+            # A sorted set ordered by time makes "which jobs are due?" a quick lookup
+            pipe.zadd(keys.DELAYED, {job.id: run_at})
+        else:
+            # Push on the left. Workers take from the right, so the oldest job runs first.
+            pipe.lpush(keys.WAITING, job.id)
         pipe.execute()
     return job
 
@@ -160,33 +185,20 @@ def schedule_retry(
                 "updated_at": time.time(),
             },
         )
-        # A sorted set ordered by time makes "which jobs are due?" a quick lookup
         pipe.zadd(keys.DELAYED, {job_id: run_at})
         pipe.lrem(keys.PROCESSING, 1, job_id)
         pipe.execute()
 
 
-def move_due_retries(client: redis.Redis) -> list[str]:
-    """Move retries whose time has come back to the waiting list. Returns the moved ids.
+def find_due_jobs(client: redis.Redis, now: float) -> list[str]:
+    """Ids of delayed jobs whose time has come, earliest first, at most 100 at a time."""
+    return client.zrangebyscore(keys.DELAYED, "-inf", now, start=0, num=100)
 
-    TEMPORARY: step 6 replaces this with a scheduler that moves each job in one atomic
-    action. Here, a crash between the zrem and the transaction below would lose the retry.
-    """
-    moved = []
-    for job_id in client.zrangebyscore(keys.DELAYED, "-inf", time.time()):
-        # zrem returns 1 only for the worker that really removed the id, so when
-        # several workers see the same due job, only one of them queues it
-        if client.zrem(keys.DELAYED, job_id) == 0:
-            continue
-        with client.pipeline(transaction=True) as pipe:
-            pipe.hset(
-                keys.job_key(job_id),
-                mapping={"status": JobStatus.WAITING.value, "updated_at": time.time()},
-            )
-            pipe.lpush(keys.WAITING, job_id)
-            pipe.execute()
-        moved.append(job_id)
-    return moved
+
+def move_due_job(client: redis.Redis, job_id: str, now: float) -> bool:
+    """Queue one due job. Returns False if another scheduler got to it first."""
+    script_keys = [keys.DELAYED, keys.job_key(job_id), keys.WAITING]
+    return client.eval(MOVE_DUE_JOB_SCRIPT, len(script_keys), *script_keys, job_id, now) == 1
 
 
 def drop_missing_job(client: redis.Redis, job_id: str) -> None:

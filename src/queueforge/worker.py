@@ -13,7 +13,8 @@ import time
 import redis
 from redis.exceptions import RedisError
 
-from queueforge import queue
+from queueforge import queue, scheduler
+from queueforge.background import run_repeatedly
 from queueforge.backoff import retry_delay
 from queueforge.config import settings
 from queueforge.handlers import HANDLERS, PermanentError
@@ -22,6 +23,9 @@ from queueforge.redis_client import SOCKET_TIMEOUT_SECONDS, create_redis_client
 
 # How long to wait inside Redis for a job before checking if we were asked to stop
 BLOCK_SECONDS = 2
+
+# How often to look for delayed jobs that are due
+SCHEDULER_SECONDS = 1
 
 HOSTNAME = socket.gethostname()
 
@@ -105,10 +109,6 @@ def run(client: redis.Redis, stop: threading.Event) -> None:
     while not stop.is_set():
         job_id = None
         try:
-            # TEMPORARY: step 6 moves this into its own scheduler loop
-            for due_id in queue.move_due_retries(client):
-                logger.info("retry is due, moved to waiting", extra={"job_id": due_id})
-
             job_id = queue.take_job(client, BLOCK_SECONDS)
             if job_id is not None:
                 process_job(client, job_id)
@@ -134,8 +134,15 @@ def main() -> None:
     signal.signal(signal.SIGINT, request_stop)  # Ctrl+C
     signal.signal(signal.SIGTERM, request_stop)  # docker compose stop
 
+    client = create_redis_client()
+
+    def run_scheduler() -> None:
+        scheduler.move_due_jobs(client)
+
+    run_repeatedly(run_scheduler, SCHEDULER_SECONDS, stop)
+
     logger.info("worker ready")
-    run(create_redis_client(), stop)
+    run(client, stop)
     logger.info("worker stopped")
 
 

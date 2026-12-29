@@ -57,9 +57,10 @@ def create_job(body: JobCreate) -> Job:
             status_code=400,
             detail=f"Unknown job type {body.type!r}. Known types: {known_types}",
         )
-    # delay_seconds is accepted but not used yet. Delayed jobs arrive in step 6.
     max_attempts = body.max_attempts or settings.default_max_attempts
-    return queue.enqueue(redis_client, body.type, body.payload, max_attempts)
+    return queue.enqueue(
+        redis_client, body.type, body.payload, max_attempts, body.delay_seconds
+    )
 
 
 @app.get("/jobs/{job_id}")

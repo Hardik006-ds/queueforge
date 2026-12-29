@@ -3,7 +3,7 @@
 import threading
 import time
 
-from queueforge import keys, queue, worker
+from queueforge import keys, queue, scheduler, worker
 from queueforge.models import JobStatus
 from queueforge.redis_client import create_redis_client
 
@@ -50,7 +50,7 @@ def test_requeue_gives_the_job_a_fresh_start(client):
     job = queue.enqueue(client, "fail", payload={"n": 1}, max_attempts=2)
     queue.take_job(client, wait_seconds=1)
     queue.schedule_retry(client, job.id, 1, "RuntimeError: first", run_at=time.time() - 1)
-    queue.move_due_retries(client)
+    scheduler.move_due_jobs(client)
     queue.take_job(client, wait_seconds=1)
     queue.mark_dead(client, job.id, attempts=2, error="RuntimeError: second")
     dead = queue.get_job(client, job.id)
