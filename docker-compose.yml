@@ -73,5 +73,13 @@ services:
       redis:
         condition: service_healthy
 
+  locust:
+    image: locustio/locust:2.48.0
+    # Started by scripts/load_test.py, in a separate copy of the project
+    profiles: ["load"]
+    volumes:
+      - ./loadtest:/loadtest:ro
+    entrypoint: ["locust", "-f", "/loadtest/locustfile.py", "--host", "http://api:8000", "--headless"]
+
 volumes:
   redis-data:
