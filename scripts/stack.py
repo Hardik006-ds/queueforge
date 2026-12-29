@@ -50,8 +50,8 @@ class Stack:
         self.compose("up", "-d", "--wait", "--scale", f"worker={workers}")
 
     def remove(self) -> None:
-        """Delete this copy, including its Redis data."""
-        self.compose("--profile", "*", "down", "--volumes")
+        """Delete this copy, including its Redis data and the images built for it."""
+        self.compose("--profile", "*", "down", "--volumes", "--rmi", "local")
 
     def redis(self, *commands: str) -> list[str]:
         """Run redis-cli commands and return one line of output for each."""
