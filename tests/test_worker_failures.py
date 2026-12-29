@@ -47,4 +47,6 @@ def test_normal_error_is_retried(client):
     assert job.status == JobStatus.RETRYING
     assert job.attempts == 1
     assert client.zscore(keys.DELAYED, job.id) == job.run_at
+    # 2 seconds plus up to 25% jitter. updated_at is a moment after the wait was calculated.
+    assert 1.9 < job.run_at - job.updated_at < 2.5
     assert client.lrange(keys.PROCESSING, 0, -1) == []
