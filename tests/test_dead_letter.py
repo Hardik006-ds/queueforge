@@ -8,11 +8,17 @@ from queueforge.models import JobStatus
 from queueforge.redis_client import create_redis_client
 
 
+def take_and_start(client):
+    """Do what a worker does before it runs a handler."""
+    job_id = queue.take_job(client, wait_seconds=1)
+    assert queue.start_job(client, job_id, "token", lease_seconds=30)
+
+
 def make_dead_job(client):
     """Create a job and mark it dead, without running a handler."""
     job = queue.enqueue(client, "fail", payload={}, max_attempts=1)
-    queue.take_job(client, wait_seconds=1)
-    queue.mark_dead(client, job.id, attempts=1, error="RuntimeError: test")
+    take_and_start(client)
+    queue.mark_dead(client, job.id, "token", attempts=1, error="RuntimeError: test")
     return job.id
 
 
@@ -48,11 +54,13 @@ def test_dead_jobs_are_listed_newest_first_in_pages(client):
 def test_requeue_gives_the_job_a_fresh_start(client):
     # Send the job through a retry first, so run_at has a value that requeue must clear
     job = queue.enqueue(client, "fail", payload={"n": 1}, max_attempts=2)
-    queue.take_job(client, wait_seconds=1)
-    queue.schedule_retry(client, job.id, 1, "RuntimeError: first", run_at=time.time() - 1)
+    take_and_start(client)
+    queue.schedule_retry(
+        client, job.id, "token", 1, "RuntimeError: first", run_at=time.time() - 1
+    )
     scheduler.move_due_jobs(client)
-    queue.take_job(client, wait_seconds=1)
-    queue.mark_dead(client, job.id, attempts=2, error="RuntimeError: second")
+    take_and_start(client)
+    queue.mark_dead(client, job.id, "token", attempts=2, error="RuntimeError: second")
     dead = queue.get_job(client, job.id)
     assert dead.run_at is not None
 

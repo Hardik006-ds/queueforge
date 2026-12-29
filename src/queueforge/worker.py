@@ -9,11 +9,15 @@ import signal
 import socket
 import threading
 import time
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
 
 import redis
 from redis.exceptions import RedisError
 
-from queueforge import queue, scheduler
+from queueforge import queue, reaper, scheduler
 from queueforge.background import run_repeatedly
 from queueforge.backoff import retry_delay
 from queueforge.config import settings
@@ -26,6 +30,9 @@ BLOCK_SECONDS = 2
 
 # How often to look for delayed jobs that are due
 SCHEDULER_SECONDS = 1
+
+# How often to look for jobs whose worker died
+REAPER_SECONDS = 1
 
 HOSTNAME = socket.gethostname()
 
@@ -55,25 +62,63 @@ def process_job(client: redis.Redis, job_id: str) -> None:
         logger.error("job data not found, removed the id", extra=about_job)
         return
 
-    queue.mark_processing(client, job_id)
+    # A new secret for every run. Redis accepts the outcome only with the latest token.
+    token = str(uuid.uuid4())
+    if not queue.start_job(client, job_id, token, settings.lease_seconds):
+        logger.warning("job was taken back before it started", extra=about_job)
+        return
     logger.info("started type=%s", job.type, extra=about_job)
 
     try:
-        handler = HANDLERS.get(job.type)
-        if handler is None:
-            # The API rejects unknown types, but this worker may be running older code
-            raise PermanentError(f"no handler for job type {job.type!r}")
-        # Converting to JSON is inside the try because a bad result is also a job failure
-        result_json = queue.result_to_json(handler(job.payload))
+        with keep_lease_alive(client, job_id, token):
+            # Converting to JSON is in here because a bad result is also a job failure
+            result_json = queue.result_to_json(run_handler(job))
     except Exception as error:
-        handle_failure(client, job, error)
+        handle_failure(client, job, token, error)
         return
 
-    queue.mark_done(client, job_id, result_json)
-    logger.info("done result=%s", result_json, extra=about_job)
+    if queue.mark_done(client, job_id, token, result_json):
+        logger.info("done result=%s", result_json, extra=about_job)
+    else:
+        log_lost_lease(job_id)
 
 
-def handle_failure(client: redis.Redis, job: Job, error: Exception) -> None:
+def run_handler(job: Job) -> Any:
+    """Call the function for this job type and return its result."""
+    handler = HANDLERS.get(job.type)
+    if handler is None:
+        # The API rejects unknown types, but this worker may be running older code
+        raise PermanentError(f"no handler for job type {job.type!r}")
+    return handler(job.payload)
+
+
+@contextmanager
+def keep_lease_alive(client: redis.Redis, job_id: str, token: str) -> Iterator[None]:
+    """Renew the lease in the background while the code inside the with block runs."""
+
+    def renew_lease() -> None:
+        if not queue.renew_lease(client, job_id, token, settings.lease_seconds):
+            logger.warning("could not renew, lease was lost", extra={"job_id": job_id})
+            finished.set()
+
+    finished = threading.Event()
+    # Three tries per lease, so one failed renewal does not lose the job
+    heartbeat = run_repeatedly(renew_lease, settings.lease_seconds / 3, finished)
+    try:
+        yield
+    finally:
+        finished.set()
+        heartbeat.join()
+
+
+def log_lost_lease(job_id: str) -> None:
+    logger.warning(
+        "outcome ignored, the lease was lost and the job belongs to someone else",
+        extra={"job_id": job_id},
+    )
+
+
+def handle_failure(client: redis.Redis, job: Job, token: str, error: Exception) -> None:
     """Schedule a retry, or give up if retrying cannot help or attempts ran out."""
     about_job = {"job_id": job.id}
     attempts = job.attempts + 1
@@ -81,7 +126,9 @@ def handle_failure(client: redis.Redis, job: Job, error: Exception) -> None:
 
     # %r in the log lines keeps the error on one line, so every line has the job id
     if isinstance(error, PermanentError) or attempts >= job.max_attempts:
-        queue.mark_dead(client, job.id, attempts, error_text)
+        if not queue.mark_dead(client, job.id, token, attempts, error_text):
+            log_lost_lease(job.id)
+            return
         logger.error(
             "dead attempts=%d/%d error=%r", attempts, job.max_attempts, error, extra=about_job
         )
@@ -93,7 +140,10 @@ def handle_failure(client: redis.Redis, job: Job, error: Exception) -> None:
         settings.retry_max_delay_seconds,
         random.random(),
     )
-    queue.schedule_retry(client, job.id, attempts, error_text, time.time() + delay)
+    run_at = time.time() + delay
+    if not queue.schedule_retry(client, job.id, token, attempts, error_text, run_at):
+        log_lost_lease(job.id)
+        return
     logger.warning(
         "failed attempts=%d/%d retry_in=%.2fs error=%r",
         attempts,
@@ -139,7 +189,11 @@ def main() -> None:
     def run_scheduler() -> None:
         scheduler.move_due_jobs(client)
 
+    def run_reaper() -> None:
+        reaper.reap_expired_jobs(client, settings.lease_seconds)
+
     run_repeatedly(run_scheduler, SCHEDULER_SECONDS, stop)
+    run_repeatedly(run_reaper, REAPER_SECONDS, stop)
 
     logger.info("worker ready")
     run(client, stop)

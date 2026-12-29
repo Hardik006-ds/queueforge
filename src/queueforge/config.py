@@ -16,12 +16,16 @@ class Settings:
 
 def load_settings() -> Settings:
     """Read settings from the environment, using safe defaults for anything missing."""
+    lease_seconds = float(os.getenv("LEASE_SECONDS", "30"))
+    if lease_seconds < 1:
+        raise ValueError("LEASE_SECONDS must be at least 1, or healthy jobs would be reaped")
+
     return Settings(
         redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
         default_max_attempts=int(os.getenv("DEFAULT_MAX_ATTEMPTS", "3")),
         retry_base_delay_seconds=float(os.getenv("RETRY_BASE_DELAY_SECONDS", "2")),
         retry_max_delay_seconds=float(os.getenv("RETRY_MAX_DELAY_SECONDS", "60")),
-        lease_seconds=float(os.getenv("LEASE_SECONDS", "30")),
+        lease_seconds=lease_seconds,
     )
 
 

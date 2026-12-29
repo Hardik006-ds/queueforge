@@ -8,7 +8,7 @@ services:
     command: ["redis-server", "--appendonly", "yes"]
     ports:
       # 127.0.0.1 means only this PC can connect. Redis has no password here.
-      - "127.0.0.1:6379:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis-data:/data
     healthcheck:
@@ -29,7 +29,7 @@ services:
       # Inside Compose, the hostname "redis" is the redis service above
       REDIS_URL: redis://redis:6379/0
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     volumes:
       # ro = read-only: the container sees your edits but cannot change your code
       - ./src:/app/src:ro
@@ -48,6 +48,8 @@ services:
         required: false
     environment:
       REDIS_URL: redis://redis:6379/0
+      # ":-30" means 30 unless set. The chaos and benchmark scripts use a shorter lease.
+      LEASE_SECONDS: ${LEASE_SECONDS:-30}
     volumes:
       # No auto-reload here: a reload could interrupt a job. Restart the worker instead.
       - ./src:/app/src:ro

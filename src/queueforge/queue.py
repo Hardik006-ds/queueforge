@@ -7,44 +7,8 @@ from typing import Any
 
 import redis
 
-from queueforge import keys
+from queueforge import keys, scripts
 from queueforge.models import DeadJobs, Job, JobStatus
-
-# Redis runs a Lua script as one action, so nothing else can happen halfway through.
-# We need that here because the script makes a decision: only the caller whose LREM really
-# removes the id may queue the job. MULTI/EXEC cannot do "if" in the middle.
-#
-# Every key comes in through KEYS, and none is built inside the script, for two reasons:
-# Redis expects scripts to declare the keys they use (Redis Cluster needs this to send the
-# script to the right server), and our key names stay in one place, keys.py.
-REQUEUE_DEAD_SCRIPT = """
-local dead_list, job_hash, waiting_list = KEYS[1], KEYS[2], KEYS[3]
-local job_id, now = ARGV[1], ARGV[2]
-
--- 0 means remove every copy of the id
-if redis.call("LREM", dead_list, 0, job_id) == 0 then
-    return 0
-end
-redis.call("HSET", job_hash,
-    "status", "waiting", "attempts", 0, "run_at", "", "updated_at", now)
-redis.call("LPUSH", waiting_list, job_id)
-return 1
-"""
-
-# Same idea: every worker runs a scheduler, and only the one whose ZREM really removes
-# the id may queue the job. The caller finds the due ids first and runs this once per job,
-# because the script could not declare the job's key if it looked up the ids itself.
-MOVE_DUE_JOB_SCRIPT = """
-local delayed_set, job_hash, waiting_list = KEYS[1], KEYS[2], KEYS[3]
-local job_id, now = ARGV[1], ARGV[2]
-
-if redis.call("ZREM", delayed_set, job_id) == 0 then
-    return 0
-end
-redis.call("HSET", job_hash, "status", "waiting", "updated_at", now)
-redis.call("LPUSH", waiting_list, job_id)
-return 1
-"""
 
 
 def enqueue(
@@ -102,46 +66,107 @@ def take_job(client: redis.Redis, wait_seconds: float) -> str | None:
     )
 
 
-def mark_processing(client: redis.Redis, job_id: str) -> None:
-    """Record that a worker has started this job."""
-    client.hset(
+def start_job(
+    client: redis.Redis, job_id: str, token: str, lease_seconds: float
+) -> bool:
+    """Mark a taken job as processing and lease it to this worker.
+
+    Returns False if the job was given to someone else in the meantime.
+    """
+    now = time.time()
+    script_keys = [keys.PROCESSING, keys.LEASES, keys.job_key(job_id)]
+    return _run_script(
+        client, scripts.START_JOB, script_keys, job_id, token, now + lease_seconds, now
+    ) == 1
+
+
+def renew_lease(
+    client: redis.Redis, job_id: str, token: str, lease_seconds: float
+) -> bool:
+    """Move the deadline forward. Returns False if the lease is no longer ours."""
+    script_keys = [keys.LEASES, keys.job_key(job_id)]
+    deadline = time.time() + lease_seconds
+    return _run_script(client, scripts.RENEW_LEASE, script_keys, job_id, token, deadline) == 1
+
+
+def mark_done(client: redis.Redis, job_id: str, token: str, result_json: str) -> bool:
+    """Record success and save the result. Returns False if the lease was lost."""
+    return _finish_job(client, job_id, token, JobStatus.DONE, {"result": result_json})
+
+
+def mark_dead(
+    client: redis.Redis, job_id: str, token: str, attempts: int, error: str
+) -> bool:
+    """Record that the job failed for good, and add it to the dead letter list.
+
+    Returns False if the lease was lost.
+    """
+    changes = {"attempts": attempts, "last_error": error}
+    return _finish_job(client, job_id, token, JobStatus.DEAD, changes)
+
+
+def schedule_retry(
+    client: redis.Redis, job_id: str, token: str, attempts: int, error: str, run_at: float
+) -> bool:
+    """Record a failure and park the job until run_at. Returns False if the lease was lost."""
+    changes = {"attempts": attempts, "last_error": error, "run_at": run_at}
+    return _finish_job(client, job_id, token, JobStatus.RETRYING, changes)
+
+
+def _finish_job(
+    client: redis.Redis,
+    job_id: str,
+    token: str,
+    status: JobStatus,
+    changes: dict[str, str | int | float],
+) -> bool:
+    """Save the outcome and take the job off the processing list, if the lease is ours."""
+    destination = keys.DELAYED if status == JobStatus.RETRYING else keys.DEAD
+    script_keys = [keys.PROCESSING, keys.LEASES, keys.job_key(job_id), destination]
+    # The script wants a flat list: name, value, name, value...
+    fields = [item for pair in changes.items() for item in pair]
+    fields += ["updated_at", time.time()]
+    return _run_script(
+        client,
+        scripts.FINISH_JOB,
+        script_keys,
+        job_id,
+        token,
+        status.value,
+        changes.get("run_at", ""),
+        *fields,
+    ) == 1
+
+
+def add_missing_leases(client: redis.Redis, deadline: float) -> None:
+    """Give every job in processing that has no lease a deadline.
+
+    A live worker replaces it with its own lease a moment later. If the worker died before
+    it could, the deadline passes and the job is recovered like any other.
+    """
+    job_ids = client.lrange(keys.PROCESSING, 0, -1)
+    if job_ids:
+        # nx=True adds missing leases only, and never changes one that exists
+        client.zadd(keys.LEASES, {job_id: deadline for job_id in job_ids}, nx=True)
+
+
+def find_expired_leases(client: redis.Redis, now: float) -> list[str]:
+    """Ids of jobs whose worker missed its deadline, at most 100 at a time."""
+    return client.zrangebyscore(keys.LEASES, "-inf", now, start=0, num=100)
+
+
+def reap_job(client: redis.Redis, job_id: str, now: float) -> str | None:
+    """Take an expired job away from its worker. Returns its new status, or None if skipped."""
+    script_keys = [
+        keys.PROCESSING,
+        keys.LEASES,
         keys.job_key(job_id),
-        mapping={"status": JobStatus.PROCESSING.value, "updated_at": time.time()},
-    )
-
-
-def mark_done(client: redis.Redis, job_id: str, result_json: str) -> None:
-    """Record success and save the result."""
-    # One transaction, so a finished job is never left in the processing list
-    with client.pipeline(transaction=True) as pipe:
-        pipe.hset(
-            keys.job_key(job_id),
-            mapping={
-                "status": JobStatus.DONE.value,
-                "result": result_json,
-                "updated_at": time.time(),
-            },
-        )
-        pipe.lrem(keys.PROCESSING, 1, job_id)
-        pipe.execute()
-
-
-def mark_dead(client: redis.Redis, job_id: str, attempts: int, error: str) -> None:
-    """Record that the job failed for good, and add it to the dead letter list."""
-    # One transaction, so the job moves from processing to dead with no gap
-    with client.pipeline(transaction=True) as pipe:
-        pipe.hset(
-            keys.job_key(job_id),
-            mapping={
-                "status": JobStatus.DEAD.value,
-                "attempts": attempts,
-                "last_error": error,
-                "updated_at": time.time(),
-            },
-        )
-        pipe.lpush(keys.DEAD, job_id)
-        pipe.lrem(keys.PROCESSING, 1, job_id)
-        pipe.execute()
+        keys.WAITING,
+        keys.DEAD,
+    ]
+    error = "Lease expired: the worker stopped responding"
+    status = _run_script(client, scripts.REAP_JOB, script_keys, job_id, now, error)
+    return None if status == "skipped" else status
 
 
 def list_dead(client: redis.Redis, limit: int, offset: int) -> DeadJobs:
@@ -163,31 +188,7 @@ def list_dead(client: redis.Redis, limit: int, offset: int) -> DeadJobs:
 def requeue_dead(client: redis.Redis, job_id: str) -> bool:
     """Give a dead job a fresh start. Returns False if it is not in the dead list."""
     script_keys = [keys.DEAD, keys.job_key(job_id), keys.WAITING]
-    moved = client.eval(
-        REQUEUE_DEAD_SCRIPT, len(script_keys), *script_keys, job_id, time.time()
-    )
-    return moved == 1
-
-
-def schedule_retry(
-    client: redis.Redis, job_id: str, attempts: int, error: str, run_at: float
-) -> None:
-    """Record a failure and park the job until run_at (unix time)."""
-    # One transaction, so the job moves from processing to delayed with no gap
-    with client.pipeline(transaction=True) as pipe:
-        pipe.hset(
-            keys.job_key(job_id),
-            mapping={
-                "status": JobStatus.RETRYING.value,
-                "attempts": attempts,
-                "last_error": error,
-                "run_at": run_at,
-                "updated_at": time.time(),
-            },
-        )
-        pipe.zadd(keys.DELAYED, {job_id: run_at})
-        pipe.lrem(keys.PROCESSING, 1, job_id)
-        pipe.execute()
+    return _run_script(client, scripts.REQUEUE_DEAD, script_keys, job_id, time.time()) == 1
 
 
 def find_due_jobs(client: redis.Redis, now: float) -> list[str]:
@@ -198,12 +199,22 @@ def find_due_jobs(client: redis.Redis, now: float) -> list[str]:
 def move_due_job(client: redis.Redis, job_id: str, now: float) -> bool:
     """Queue one due job. Returns False if another scheduler got to it first."""
     script_keys = [keys.DELAYED, keys.job_key(job_id), keys.WAITING]
-    return client.eval(MOVE_DUE_JOB_SCRIPT, len(script_keys), *script_keys, job_id, now) == 1
+    return _run_script(client, scripts.MOVE_DUE_JOB, script_keys, job_id, now) == 1
 
 
 def drop_missing_job(client: redis.Redis, job_id: str) -> None:
     """Remove an id whose job data no longer exists."""
-    client.lrem(keys.PROCESSING, 1, job_id)
+    with client.pipeline(transaction=True) as pipe:
+        pipe.lrem(keys.PROCESSING, 1, job_id)
+        pipe.zrem(keys.LEASES, job_id)
+        pipe.execute()
+
+
+def _run_script(
+    client: redis.Redis, script: str, script_keys: list[str], *args: str | int | float
+) -> int | str:
+    """Run a Lua script. Redis needs to be told how many of the values are keys."""
+    return client.eval(script, len(script_keys), *script_keys, *args)
 
 
 def result_to_json(result: Any) -> str:

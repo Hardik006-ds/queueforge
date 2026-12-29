@@ -6,6 +6,7 @@ WAITING = PREFIX + "waiting"
 PROCESSING = PREFIX + "processing"
 DELAYED = PREFIX + "delayed"
 DEAD = PREFIX + "dead"
+LEASES = PREFIX + "leases"
 
 
 def job_key(job_id: str) -> str:
