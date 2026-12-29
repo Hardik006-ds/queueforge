@@ -3,7 +3,7 @@
 import logging
 from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
@@ -11,7 +11,7 @@ from redis.exceptions import RedisError
 from queueforge import queue
 from queueforge.config import settings
 from queueforge.handlers import HANDLERS
-from queueforge.models import DeadJobs, Job, JobCreate
+from queueforge.models import DeadJobs, Job, JobCreate, Stats
 from queueforge.redis_client import create_redis_client
 
 logger = logging.getLogger("uvicorn.error")
@@ -48,8 +48,8 @@ def health():
 
 
 @app.post("/jobs", status_code=201)
-def create_job(body: JobCreate) -> Job:
-    """Create a job and queue it."""
+def create_job(body: JobCreate, response: Response) -> Job:
+    """Create a job and queue it. A repeated idempotency_key returns the first job."""
     # Tell the caller now, instead of accepting a job that can only fail later
     if body.type not in HANDLERS:
         known_types = ", ".join(sorted(HANDLERS))
@@ -58,9 +58,24 @@ def create_job(body: JobCreate) -> Job:
             detail=f"Unknown job type {body.type!r}. Known types: {known_types}",
         )
     max_attempts = body.max_attempts or settings.default_max_attempts
-    return queue.enqueue(
-        redis_client, body.type, body.payload, max_attempts, body.delay_seconds
+    if body.idempotency_key is None:
+        return queue.enqueue(
+            redis_client, body.type, body.payload, max_attempts, body.delay_seconds
+        )
+
+    job, created = queue.enqueue_once(
+        redis_client,
+        body.idempotency_key,
+        settings.idempotency_window_seconds,
+        body.type,
+        body.payload,
+        max_attempts,
+        body.delay_seconds,
     )
+    if not created:
+        # 201 means "created", and this time nothing was
+        response.status_code = 200
+    return job
 
 
 @app.get("/jobs/{job_id}")
@@ -70,6 +85,12 @@ def read_job(job_id: str) -> Job:
     if job is None:
         raise HTTPException(status_code=404, detail="Job not found")
     return job
+
+
+@app.get("/stats")
+def read_stats() -> Stats:
+    """Count the jobs in each state."""
+    return queue.get_stats(redis_client)
 
 
 @app.get("/dead")

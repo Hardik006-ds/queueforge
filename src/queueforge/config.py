@@ -12,6 +12,7 @@ class Settings:
     retry_base_delay_seconds: float
     retry_max_delay_seconds: float
     lease_seconds: float
+    idempotency_window_seconds: int
 
 
 def load_settings() -> Settings:
@@ -26,6 +27,8 @@ def load_settings() -> Settings:
         retry_base_delay_seconds=float(os.getenv("RETRY_BASE_DELAY_SECONDS", "2")),
         retry_max_delay_seconds=float(os.getenv("RETRY_MAX_DELAY_SECONDS", "60")),
         lease_seconds=lease_seconds,
+        # 86400 seconds is one day
+        idempotency_window_seconds=int(os.getenv("IDEMPOTENCY_WINDOW_SECONDS", "86400")),
     )
 
 

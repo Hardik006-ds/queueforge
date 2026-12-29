@@ -16,7 +16,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest~=9.2.0"]
+# httpx2 is what FastAPI's TestClient uses to call the API in tests
+dev = ["pytest~=9.2.0", "httpx2~=2.18.4"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -9,6 +9,26 @@ Redis expects scripts to declare the keys they use (Redis Cluster needs this to 
 script to the right server), and our key names stay in one place, keys.py.
 """
 
+# Create a job, unless this idempotency key was already used. Saving the key and the job
+# in one action means the key can never point to a job that was not created.
+ENQUEUE_ONCE = """
+local idempotency_key, job_hash, waiting_list, delayed_set = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+local job_id, window_seconds, run_at = ARGV[1], ARGV[2], ARGV[3]
+
+-- NX: only if the key does not exist yet. EX: forget it after this many seconds.
+if not redis.call("SET", idempotency_key, job_id, "NX", "EX", window_seconds) then
+    return redis.call("GET", idempotency_key)
+end
+-- From the 4th argument on, ARGV holds the job fields: name, value, name, value...
+redis.call("HSET", job_hash, unpack(ARGV, 4))
+if run_at ~= "" then
+    redis.call("ZADD", delayed_set, run_at, job_id)
+else
+    redis.call("LPUSH", waiting_list, job_id)
+end
+return job_id
+"""
+
 # A dead job gets a fresh start. If several people requeue it at once, only one succeeds.
 REQUEUE_DEAD = """
 local dead_list, job_hash, waiting_list = KEYS[1], KEYS[2], KEYS[3]
@@ -83,6 +103,8 @@ if status == "retrying" then
     redis.call("ZADD", destination, run_at, job_id)
 elseif status == "dead" then
     redis.call("LPUSH", destination, job_id)
+else
+    redis.call("INCR", destination)
 end
 return 1
 """

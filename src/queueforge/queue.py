@@ -8,7 +8,7 @@ from typing import Any
 import redis
 
 from queueforge import keys, scripts
-from queueforge.models import DeadJobs, Job, JobStatus
+from queueforge.models import DeadJobs, Job, JobStatus, Stats
 
 
 def enqueue(
@@ -19,10 +19,68 @@ def enqueue(
     delay_seconds: float | None = None,
 ) -> Job:
     """Save a new job and queue it, now or after delay_seconds."""
+    job = _new_job(job_type, payload, max_attempts, delay_seconds)
+
+    # transaction=True wraps both commands in MULTI/EXEC, so no other program
+    # can see a job that is saved but not queued, or queued but not saved.
+    with client.pipeline(transaction=True) as pipe:
+        pipe.hset(keys.job_key(job.id), mapping=_to_hash(job))
+        if job.run_at:
+            # A sorted set ordered by time makes "which jobs are due?" a quick lookup
+            pipe.zadd(keys.DELAYED, {job.id: job.run_at})
+        else:
+            # Push on the left. Workers take from the right, so the oldest job runs first.
+            pipe.lpush(keys.WAITING, job.id)
+        pipe.execute()
+    return job
+
+
+def enqueue_once(
+    client: redis.Redis,
+    idempotency_key: str,
+    window_seconds: int,
+    job_type: str,
+    payload: dict[str, Any],
+    max_attempts: int,
+    delay_seconds: float | None = None,
+) -> tuple[Job, bool]:
+    """Like enqueue, but the same key within the window returns the first job again.
+
+    Returns the job, and whether this call created it.
+    """
+    job = _new_job(job_type, payload, max_attempts, delay_seconds)
+    script_keys = [
+        keys.idempotency_key(idempotency_key),
+        keys.job_key(job.id),
+        keys.WAITING,
+        keys.DELAYED,
+    ]
+    fields = [item for pair in _to_hash(job).items() for item in pair]
+    winner_id = _run_script(
+        client,
+        scripts.ENQUEUE_ONCE,
+        script_keys,
+        job.id,
+        window_seconds,
+        job.run_at or "",
+        *fields,
+    )
+    if winner_id == job.id:
+        return job, True
+    return get_job(client, winner_id), False
+
+
+def _new_job(
+    job_type: str,
+    payload: dict[str, Any],
+    max_attempts: int,
+    delay_seconds: float | None,
+) -> Job:
+    """Build a job without saving it."""
     now = time.time()
     # A delay of 0 is the same as no delay
     run_at = now + delay_seconds if delay_seconds else None
-    job = Job(
+    return Job(
         id=str(uuid.uuid4()),
         type=job_type,
         payload=payload,
@@ -34,19 +92,6 @@ def enqueue(
         updated_at=now,
         run_at=run_at,
     )
-
-    # transaction=True wraps both commands in MULTI/EXEC, so no other program
-    # can see a job that is saved but not queued, or queued but not saved.
-    with client.pipeline(transaction=True) as pipe:
-        pipe.hset(keys.job_key(job.id), mapping=_to_hash(job))
-        if run_at:
-            # A sorted set ordered by time makes "which jobs are due?" a quick lookup
-            pipe.zadd(keys.DELAYED, {job.id: run_at})
-        else:
-            # Push on the left. Workers take from the right, so the oldest job runs first.
-            pipe.lpush(keys.WAITING, job.id)
-        pipe.execute()
-    return job
 
 
 def get_job(client: redis.Redis, job_id: str) -> Job | None:
@@ -121,7 +166,11 @@ def _finish_job(
     changes: dict[str, str | int | float],
 ) -> bool:
     """Save the outcome and take the job off the processing list, if the lease is ours."""
-    destination = keys.DELAYED if status == JobStatus.RETRYING else keys.DEAD
+    destination = {
+        JobStatus.DONE: keys.DONE_COUNT,
+        JobStatus.RETRYING: keys.DELAYED,
+        JobStatus.DEAD: keys.DEAD,
+    }[status]
     script_keys = [keys.PROCESSING, keys.LEASES, keys.job_key(job_id), destination]
     # The script wants a flat list: name, value, name, value...
     fields = [item for pair in changes.items() for item in pair]
@@ -189,6 +238,28 @@ def requeue_dead(client: redis.Redis, job_id: str) -> bool:
     """Give a dead job a fresh start. Returns False if it is not in the dead list."""
     script_keys = [keys.DEAD, keys.job_key(job_id), keys.WAITING]
     return _run_script(client, scripts.REQUEUE_DEAD, script_keys, job_id, time.time()) == 1
+
+
+def get_stats(client: redis.Redis) -> Stats:
+    """Count the jobs in each state."""
+    # One transaction, so all the numbers are from the same moment
+    with client.pipeline(transaction=True) as pipe:
+        pipe.llen(keys.WAITING)
+        pipe.zcard(keys.DELAYED)
+        pipe.llen(keys.PROCESSING)
+        pipe.get(keys.DONE_COUNT)
+        pipe.llen(keys.DEAD)
+        # Only leases whose deadline is still in the future
+        pipe.zcount(keys.LEASES, time.time(), "+inf")
+        waiting, delayed, processing, done, dead, active_leases = pipe.execute()
+    return Stats(
+        waiting=waiting,
+        delayed=delayed,
+        processing=processing,
+        done=done or 0,
+        dead=dead,
+        active_leases=active_leases,
+    )
 
 
 def find_due_jobs(client: redis.Redis, now: float) -> list[str]:

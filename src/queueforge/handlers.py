@@ -3,6 +3,11 @@
 These four are demo handlers for testing the queue.
 A handler gets the payload, returns a JSON-friendly result, and raises to report failure.
 A normal exception means "try again later". PermanentError means "do not bother".
+
+IMPORTANT: a handler can run twice for the same job. The queue promises "at least once": if
+a worker dies after doing the work but before saving that it is done, the job runs again.
+So a handler must be safe to repeat. For example, set a value instead of adding to it, or
+check whether the email was already sent before sending it.
 """
 
 import random

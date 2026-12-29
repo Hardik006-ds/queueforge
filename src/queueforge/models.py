@@ -28,6 +28,8 @@ class JobCreate(BaseModel):
     max_attempts: int | None = Field(default=None, ge=1, le=20)
     # The limit of 30 days catches mistakes, such as sending milliseconds
     delay_seconds: float | None = Field(default=None, ge=0, le=30 * 24 * 60 * 60)
+    # Send the same key again to get the first job back instead of creating a duplicate
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=200)
 
     @field_validator("payload")
     @classmethod
@@ -65,3 +67,16 @@ class DeadJobs(BaseModel):
     # How many dead jobs exist in all, not just on this page
     total: int
     jobs: list[Job]
+
+
+class Stats(BaseModel):
+    """How many jobs are in each state right now."""
+
+    waiting: int
+    # Includes failed jobs that are waiting for a retry
+    delayed: int
+    processing: int
+    # Successful runs since the start. The others are current list sizes.
+    done: int
+    dead: int
+    active_leases: int
